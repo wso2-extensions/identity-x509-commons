@@ -33,6 +33,9 @@ import java.io.IOException;
 import java.io.UnsupportedEncodingException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.cert.CertificateEncodingException;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
@@ -52,6 +55,8 @@ public class X509CertificateAuthenticationValve extends ValveBase {
     private static final String CERT_PEM_END = "[-]+(END CERTIFICATE)[-]+";
     private static final Pattern PATTERN = Pattern.compile(CERT_PEM_START + "([^-]+)" + CERT_PEM_END);
     private static final String X509_HEADER_NAME = "javax.servlet.request.X509Certificate";
+    private static final String SHA_256 = "SHA-256";
+    private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
     private X509ServerConfiguration config = null;
 
     private static final Log log = LogFactory.getLog(X509CertificateAuthenticationValve.class);
@@ -85,7 +90,7 @@ public class X509CertificateAuthenticationValve extends ValveBase {
     }
 
     /**
-     * Returns the X509Certificate extracted from the request header.
+     * Returns the X509Certificate extracted from the request header, only if it is explicitly trusted.
      *
      * @param request
      * @return X509Certificate
@@ -109,7 +114,76 @@ public class X509CertificateAuthenticationValve extends ValveBase {
                 }
             }
         }
+        if (certificate == null) {
+            return null;
+        }
+        // A certificate carried in a request header is only honoured when it passes trusted certificate validation.
+        if (!isHeaderCertificateTrusted(certificate)) {
+            return null;
+        }
         return certificate;
+    }
+
+    /**
+     * Decide whether to trust a certificate received through the X.509 request header.
+     * If trusted-certificate validation is switched off, every such certificate is trusted.
+     * Otherwise, it is trusted only if it matches a pinned issuer DN and SHA-256 thumbprint.
+     *
+     * @param certificate certificate parsed from the X.509 request header.
+     * @return true if the certificate should be trusted for the request header path.
+     */
+    private boolean isHeaderCertificateTrusted(X509Certificate certificate) {
+
+        X509ServerConfiguration serverConfiguration = X509ServerConfiguration.getInstance();
+        // Nothing needs to be computed or matched when trusted certificate validation itself is switched off.
+        if (!serverConfiguration.isTrustedCertificateValidationEnabled()) {
+            return true;
+        }
+
+        String thumbprint;
+        try {
+            thumbprint = calculateSha256Thumbprint(certificate);
+        } catch (CertificateEncodingException | NoSuchAlgorithmException e) {
+            log.error("Error occurred while calculating the SHA-256 thumbprint of the certificate with serial "
+                    + "number: " + certificate.getSerialNumber() + " asserted through the request header. The "
+                    + "certificate will not be honoured.", e);
+            return false;
+        }
+
+        if (!serverConfiguration.isTrustedCertificate(certificate.getIssuerDN().getName(), thumbprint)) {
+            log.warn("The certificate with serial number: " + certificate.getSerialNumber() + " and SHA-256 "
+                    + "thumbprint: " + thumbprint + " asserted through the request header does not match any of the "
+                    + serverConfiguration.getTrustedCertificateCount() + " configured trusted certificates. The "
+                    + "certificate will not be honoured.");
+            return false;
+        }
+
+        if (log.isDebugEnabled()) {
+            log.debug("The certificate with serial number: " + certificate.getSerialNumber() + " asserted through "
+                    + "the request header matches a configured trusted certificate.");
+        }
+        return true;
+    }
+
+    /**
+     * Calculate the SHA-256 thumbprint of the certificate itself, as lower case hexadecimal.
+     *
+     * @param certificate certificate to fingerprint.
+     * @return lower case hexadecimal SHA-256 thumbprint.
+     * @throws CertificateEncodingException if the certificate cannot be encoded.
+     * @throws NoSuchAlgorithmException     if SHA-256 is unavailable.
+     */
+    private String calculateSha256Thumbprint(X509Certificate certificate)
+            throws CertificateEncodingException, NoSuchAlgorithmException {
+
+        byte[] digest = MessageDigest.getInstance(SHA_256).digest(certificate.getEncoded());
+        char[] hex = new char[digest.length * 2];
+        for (int i = 0; i < digest.length; i++) {
+            int unsignedByte = digest[i] & 0xFF;
+            hex[i * 2] = HEX_CHARS[unsignedByte >>> 4];
+            hex[i * 2 + 1] = HEX_CHARS[unsignedByte & 0x0F];
+        }
+        return new String(hex);
     }
 
     /**
